@@ -6,12 +6,22 @@
 //
 
 import SwiftUI
+import Authenticator // <--- 1. Import this
 
 @main
 struct ski_ppt_swiftApp: App {
+    
+    init() {
+        // We configure Amplify when the app launches
+        SkiNetworkManager.shared.configure()
+    }
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            // 2. Wrap your ContentView in the Authenticator
+            Authenticator { state in
+                ContentView()
+            }
         }
     }
 }
