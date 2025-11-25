@@ -28,6 +28,22 @@ struct ContentView: View {
                     Text("You: \(pttManager.userLabel)")
                         .font(.caption)
                         .foregroundColor(.secondary)
+                    
+                    if let speaker = pttManager.currentSpeakerName {
+                        HStack(spacing: 6) {
+                            Image(systemName: speaker == pttManager.userLabel ? "person.crop.circle.badge.checkmark" : "person.wave.2.fill")
+                            Text("Currently talking: \(speaker == pttManager.userLabel ? "You" : speaker)")
+                        }
+                        .font(.caption)
+                        .foregroundColor(speaker == pttManager.userLabel ? .green : .blue)
+                    } else if pttManager.isJoined {
+                        HStack(spacing: 6) {
+                            Image(systemName: "person.wave.2")
+                            Text("Currently talking: —")
+                        }
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    }
                 }
                 
                 Spacer()

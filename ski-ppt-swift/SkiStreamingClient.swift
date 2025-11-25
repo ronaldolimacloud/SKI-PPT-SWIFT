@@ -4,7 +4,7 @@
 import Foundation
 import AVFoundation
 
-/// Thin WebSocket client for streaming audio frames using Opus.
+/// Thin WebSocket client for streaming Opus audio frames.
 /// - Outgoing: base64-encoded Opus packets in JSON.
 /// - Incoming: JSON with base64-encoded Opus packets, decoded to AVAudioPCMBuffer.
 final class SkiStreamingClient: NSObject, URLSessionWebSocketDelegate {
@@ -13,8 +13,9 @@ final class SkiStreamingClient: NSObject, URLSessionWebSocketDelegate {
 
     /// Raw binary frame callback (legacy / debugging).
     var onFrameReceived: ((Data) -> Void)?
-    /// Decoded PCM buffer callback (preferred).
-    var onBufferReceived: ((AVAudioPCMBuffer) -> Void)?
+
+    /// Decoded PCM buffer + optional speaker name.
+    var onRemoteBufferReceived: ((String?, AVAudioPCMBuffer) -> Void)?
 
     private var webSocketTask: URLSessionWebSocketTask?
     private(set) var isConnected = false
@@ -34,14 +35,11 @@ final class SkiStreamingClient: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: - URL construction
 
-    /// Update this to your real AWS WebSocket URL.
-    /// e.g. wss://xyz.execute-api.ap-southeast-1.amazonaws.com/production
+    /// Build the WebSocket URL for API Gateway
     private func makeURL(channelId: String, senderId: String) -> URL {
         var comps = URLComponents()
         comps.scheme = "wss"
-        // 👇 ONLY the domain here, no "wss://" and no "/production/"
         comps.host   = "7e3gi85oj6.execute-api.ap-southeast-2.amazonaws.com"
-        // 👇 Stage name becomes the path. Either "/production" or "/production/" is fine.
         comps.path   = "/production"
         comps.queryItems = [
             URLQueryItem(name: "channelId", value: channelId),
@@ -147,7 +145,7 @@ final class SkiStreamingClient: NSObject, URLSessionWebSocketDelegate {
                     if let text = String(data: data, encoding: .utf8) {
                         self.decodeIncomingJSON(Data(text.utf8))
                     } else {
-                        // Fallback for raw binary frames (old PCM path, if ever used).
+                        // Fallback for raw binary frames (old PCM path, if you ever use it again)
                         self.onFrameReceived?(data)
                     }
 
@@ -191,7 +189,8 @@ final class SkiStreamingClient: NSObject, URLSessionWebSocketDelegate {
                 return
             }
 
-            if let name = msg.displayName ?? msg.senderId {
+            let name = msg.displayName ?? msg.senderId
+            if let name {
                 print("🔁 Remote Opus frame from: \(name), bytes=\(audioData.count)")
             } else {
                 print("🔁 Remote Opus frame, bytes=\(audioData.count)")
@@ -202,7 +201,7 @@ final class SkiStreamingClient: NSObject, URLSessionWebSocketDelegate {
                 return
             }
 
-            onBufferReceived?(pcmBuffer)
+            onRemoteBufferReceived?(name, pcmBuffer)
 
         } catch {
             print("⚠️ Failed to decode incoming JSON: \(error)")

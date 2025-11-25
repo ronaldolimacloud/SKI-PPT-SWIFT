@@ -49,6 +49,7 @@ final class SkiPTTManager: NSObject, ObservableObject {
     @Published var statusMessage = "Initializing..."
     @Published var messages: [LocalMessage] = []
     @Published var userLabel: String
+    @Published var currentSpeakerName: String?
     
     // MARK: - Identity
     
@@ -69,8 +70,14 @@ final class SkiPTTManager: NSObject, ObservableObject {
     /// Whether we currently have an input tap installed
     private var micTapInstalled = false
     
+    /// Track if playerNode was attached already
+    private var playerAttached = false
+    
     /// WebSocket streaming client (Opus in/out)
     private let streamingClient = SkiStreamingClient.shared
+    
+    /// Work item to clear speaker name after a short delay
+    private var speakerClearWorkItem: DispatchWorkItem?
     
     // MARK: - Fallback Recorder (S3/AppSync)
     
@@ -80,14 +87,12 @@ final class SkiPTTManager: NSObject, ObservableObject {
     // MARK: - Init
     
     private override init() {
-        // Identity setup before super.init
         let device = UIDevice.current
         self.userLabel = device.name
         self.senderId = device.identifierForVendor?.uuidString ?? UUID().uuidString
         
         super.init()
         
-        // PTT manages activation, but we set defaults here
         configureAudioSession()
         setupChannelManager()
         subscribeToOfflineMessages()
@@ -153,7 +158,7 @@ final class SkiPTTManager: NSObject, ObservableObject {
         
         channelManager?.requestJoinChannel(
             channelUUID: channelUUID,
-            descriptor: channelDescriptor
+        descriptor: channelDescriptor
         )
     }
     
@@ -186,13 +191,14 @@ final class SkiPTTManager: NSObject, ObservableObject {
         streamingFormat = format
         
         // Attach player node for incoming audio
-        if !audioEngine.attachedNodes.contains(playerNode) {
+        if !playerAttached {
             audioEngine.attach(playerNode)
             audioEngine.connect(
                 playerNode,
                 to: audioEngine.mainMixerNode,
                 format: format
             )
+            playerAttached = true
         }
         
         // Make sure there is no stale mic tap here.
@@ -209,11 +215,14 @@ final class SkiPTTManager: NSObject, ObservableObject {
         }
     }
     
-    /// Wire WebSocket → decoded Opus buffer → player node.
+    /// Wire WebSocket → decoded Opus buffer → player node + speaker label.
     private func setupStreamingCallbacks() {
-        streamingClient.onBufferReceived = { [weak self] buffer in
+        streamingClient.onRemoteBufferReceived = { [weak self] speakerName, buffer in
             guard let self else { return }
             Task { @MainActor in
+                if let name = speakerName {
+                    self.updateCurrentSpeaker(name)
+                }
                 self.enqueueIncomingBuffer(buffer)
             }
         }
@@ -242,7 +251,6 @@ final class SkiPTTManager: NSObject, ObservableObject {
                          format: format) { [weak self] buffer, _ in
             guard let self else { return }
             
-            // Encode using Opus
             guard let opusPacket = OpusCodec.shared.encode(buffer) else {
                 return
             }
@@ -266,6 +274,7 @@ final class SkiPTTManager: NSObject, ObservableObject {
     
     /// Schedule a decoded Opus buffer into our player node.
     private func enqueueIncomingBuffer(_ buffer: AVAudioPCMBuffer) {
+        print("🔊 [\(userLabel)] enqueueIncomingBuffer frames=\(buffer.frameLength)")
         setupStreamingIfNeeded()
         
         if !audioEngine.isRunning {
@@ -277,6 +286,24 @@ final class SkiPTTManager: NSObject, ObservableObject {
         }
         
         playerNode.scheduleBuffer(buffer, completionHandler: nil)
+    }
+    
+    // MARK: - Speaker tracking
+    
+    private func updateCurrentSpeaker(_ name: String) {
+        print("👂 [\(userLabel)] setting currentSpeakerName = \(name)")
+        currentSpeakerName = name
+        
+        // Clear after a short silence window
+        speakerClearWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            // Only clear if we haven't switched to someone else
+            if self?.currentSpeakerName == name {
+                self?.currentSpeakerName = nil
+            }
+        }
+        speakerClearWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: workItem)
     }
     
     // MARK: - Fallback Recording (S3/AppSync)
@@ -337,7 +364,6 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         }
         
         do {
-            // Keep same category/mode as configureAudioSession
             try audioSession.setCategory(
                 .playAndRecord,
                 mode: .voiceChat,
@@ -351,7 +377,6 @@ extension SkiPTTManager: PTChannelManagerDelegate {
             )
             try audioSession.setActive(true)
             
-            // Prepare engine + player (no mic tap yet)
             setupStreamingIfNeeded()
         } catch {
             print("❌ Failed to configure/activate audio session in didActivate: \(error)")
@@ -364,6 +389,9 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         DispatchQueue.main.async {
             self.statusMessage = "PTT inactive"
             self.isTransmitting = false
+            if self.currentSpeakerName == self.userLabel {
+                self.currentSpeakerName = nil
+            }
         }
         
         stopMicrophoneStreaming()
@@ -378,7 +406,6 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         }
         print("✅ Joined channel")
         
-        // Connect WebSocket → API Gateway → Lambda → DynamoDB
         startStreamingForChannel()
         
         channelManager.setTransmissionMode(.fullDuplex,
@@ -396,6 +423,9 @@ extension SkiPTTManager: PTChannelManagerDelegate {
             self.isJoined = false
             self.statusMessage = "Left channel"
             self.isTransmitting = false
+            if self.currentSpeakerName == self.userLabel {
+                self.currentSpeakerName = nil
+            }
         }
         stopStreamingForChannel()
         stopMicrophoneStreaming()
@@ -425,13 +455,11 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         DispatchQueue.main.async {
             self.isTransmitting = true
             self.statusMessage = "YOU'RE LIVE"
+            self.currentSpeakerName = self.userLabel
         }
         
-        // Start live mic → Opus → WebSocket
         startMicrophoneStreaming()
-        
-        // For now we rely on live streaming only.
-        // startFallbackRecording()
+        // startFallbackRecording() // if you want S3/AppSync too
     }
     
     func channelManager(_ channelManager: PTChannelManager,
@@ -440,12 +468,12 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         DispatchQueue.main.async {
             self.isTransmitting = false
             self.statusMessage = "Listening"
+            if self.currentSpeakerName == self.userLabel {
+                self.currentSpeakerName = nil
+            }
         }
         
-        // Stop live mic → Opus → WebSocket
         stopMicrophoneStreaming()
-        
-        // Phase 1: live streaming only, no S3/AppSync upload
         // stopAndUploadFallback()
     }
     
@@ -469,7 +497,7 @@ extension SkiPTTManager: PTChannelManagerDelegate {
     }
     
     func channelManager(_ channelManager: PTChannelManager,
-                        failedToStartTransmittingInChannel channelUUID: UUID,
+                        failedToBeginTransmittingInChannel channelUUID: UUID,
                         error: Error) {
         print("❌ Live TX start failed: \(error)")
     }
@@ -528,9 +556,11 @@ extension SkiPTTManager {
     
     private func startStreamingForChannel() {
         let channelId = "HakubaSkiCrew"
-        streamingClient.connect(channelId: channelId,
-                                senderId: senderId,
-                                displayName: userLabel)
+        streamingClient.connect(
+            channelId: channelId,
+            senderId: senderId,
+            displayName: userLabel
+        )
     }
     
     private func stopStreamingForChannel() {
