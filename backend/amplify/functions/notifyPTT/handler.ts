@@ -1,101 +1,125 @@
-import type { Schema } from '../../data/resource';
-import jwt from 'jsonwebtoken';
+// amplify/functions/notifyPTT/handler.ts
+// Ultra-fast live Push-to-Talk notification (no S3 audio, silent wake-up)
+
 import { env } from '$amplify/env/notifyPTT';
+import jwt from 'jsonwebtoken';
+import {
+  DynamoDBClient,
+  QueryCommand,
+} from '@aws-sdk/client-dynamodb';
 
-// 1. Define the specific event type for DynamoDB Streams
-type DynamoDBStreamEvent = {
-  Records: {
-    eventName: 'INSERT' | 'MODIFY' | 'REMOVE';
-    dynamodb: {
-      NewImage?: any;
-    };
-  }[];
-};
+const dynamo = new DynamoDBClient({});
 
-export const handler = async (event: DynamoDBStreamEvent) => {
-  console.log('🚀 Triggered by DynamoDB Event');
+// Safe access to the injected table name (Amplify Gen 2)
+const PTTUSER_TABLE = process.env.PTTUSER_TABLE!;
+if (!PTTUSER_TABLE) {
+  throw new Error('PTTUSER_TABLE environment variable is missing');
+}
 
-  // 2. Loop through records (we only care about INSERTs of new messages)
-  for (const record of event.Records) {
-    if (record.eventName === 'INSERT') {
-      const newMessage = record.dynamodb.NewImage;
-      if (!newMessage) continue;
+// JWT caching — stays warm in Lambda container for ~50 minutes
+let cachedJwt: string | null = null;
+let jwtExpiresAt = 0;
 
-      const senderId = newMessage.senderId.S;
-      const channelId = newMessage.channelId.S;
-      
-      console.log(`Processing message from ${senderId} in channel ${channelId}`);
+const generateAppleJWT = (): string => {
+  const now = Date.now();
 
-      // 3. In a real app, you would query DynamoDB here to get all 'PTTUser' tokens.
-      // For simplicity in this scaffold, we assume you pass tokens or query them.
-      // NOTE: To query DynamoDB from this Lambda, you need to grant it access in `backend.ts`.
-      
-      // MOCK: For now, we just show WHERE the sending logic goes.
-      // In production: await sendPushToAllUsers(channelId, senderId);
-    }
+  if (cachedJwt && now < jwtExpiresAt) {
+    return cachedJwt;
   }
-  
-  return { status: 'done' };
-};
 
-// Helper to Generate JWT for Apple Auth
-const generateAppleJWT = () => {
   const { TEAM_ID, KEY_ID, APNS_KEY_CONTENT } = env;
-  
-  // Clean up the key content if copied with newlines
   const privateKey = APNS_KEY_CONTENT.replace(/\\n/g, '\n');
 
   const token = jwt.sign(
-    {
-      iss: TEAM_ID,
-      iat: Math.floor(Date.now() / 1000),
-    },
+    { iss: TEAM_ID, iat: Math.floor(now / 1000) },
     privateKey,
     {
-      header: {
-        alg: 'ES256',
-        kid: KEY_ID,
-      },
+      algorithm: 'ES256',
+      header: { alg: 'ES256', kid: KEY_ID },
     }
   );
+
+  cachedJwt = token;
+  jwtExpiresAt = now + 50 * 60 * 1000; // 50 minutes
   return token;
 };
 
-// Helper to send the actual request to Apple
-const sendPush = async (deviceToken: string, channelId: string) => {
-    const { BUNDLE_ID } = env;
-    const jwtToken = generateAppleJWT();
-    
-    // Use 'api.sandbox.push.apple.com' for Dev, 'api.push.apple.com' for Prod
-    const url = `https://api.sandbox.push.apple.com/3/device/${deviceToken}`;
-    
-    const body = {
-        aps: {
-            "content-available": 1, // Background Wakeup
-            "sound": "chime.aiff",
-            "timestamp": Math.floor(Date.now() / 1000),
-            "event": "create", // Custom data for your app
-            "channelId": channelId
-        },
-        // The critical part for PTT Framework
-        "apns-push-type": "pushtotalk" 
-    };
+const sendLivePTTPush = async (deviceToken: string, speakerName: string) => {
+  const { BUNDLE_ID } = env;
+  const jwtToken = generateAppleJWT();
 
-    try {
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: {
-                'authorization': `bearer ${jwtToken}`,
-                'apns-topic': `${BUNDLE_ID}.voip`, // Note: PTT often uses the VoIP topic or main bundle ID depending on setup. Check Apple docs for PTT specifics.
-                'apns-push-type': 'pushtotalk',
-                'apns-priority': '10'
-            },
-            body: JSON.stringify(body)
-        });
-        
-        console.log(`Push Sent: ${response.status}`);
-    } catch (error) {
-        console.error('Push Failed', error);
+  const isDev = BUNDLE_ID.includes('dev') || BUNDLE_ID.includes('sandbox');
+  const host = isDev ? 'api.sandbox.push.apple.com' : 'api.push.apple.com';
+
+  const payload = {
+    aps: {
+      'content-available': 1, // Silent + instant wake-up (this is the magic)
+    },
+    activeSpeaker: speakerName,
+    channelUUID: 'E621E1F8-C36C-495A-93FC-0C247A3E6E5F',  // ← ADD THIS
+  };
+
+  try {
+    const res = await fetch(`https://${host}/3/device/${deviceToken}`, {
+      method: 'POST',
+      headers: {
+        authorization: `bearer ${jwtToken}`,
+        'apns-topic': `${BUNDLE_ID}.voip-ptt`,
+        'apns-priority': '10',           // ← ADD
+        'apns-push-type': 'pushtotalk',        // ← ADD
+        'apns-expiration': '0',          // ← ADD
+        // NO apns-push-type, NO apns-priority → fastest possible delivery
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      console.error(`APNs error ${res.status}: ${text}`);
     }
+  } catch (error) {
+    console.error('Failed to send push:', error);
+  }
 };
 
+export const handler = async (event: any) => {
+  console.log('notifyPTT triggered');
+
+  for (const record of event.Records || []) {
+    if (record.eventName !== 'INSERT') continue;
+
+    const msg = record.dynamodb?.NewImage;
+    if (!msg) continue;
+
+    const senderId = msg.senderId?.S;
+    if (!senderId) continue;
+
+    // Make it look nice in the app (you can replace with real names later)
+    const speakerName = senderId.split('-').pop() || 'Skier';
+
+    try {
+      const result = await dynamo.send(
+        new QueryCommand({
+          TableName: PTTUSER_TABLE,
+          Limit: 200, // Safe for Hakuba-scale groups
+        })
+      );
+
+      const items = result.Items || [];
+
+      // Send live push to everyone except the sender
+      for (const user of items) {
+        const token = user.pushToken?.S;
+        const userDeviceId = user.deviceId?.S;
+
+        if (!token || userDeviceId === senderId) continue;
+
+        await sendLivePTTPush(token, speakerName);
+      }
+    } catch (error) {
+      console.error('DynamoDB query or push failed:', error);
+    }
+  }
+
+  return { status: 'ok' };
+};

@@ -1,21 +1,17 @@
 import SwiftUI
-import Amplify // Required for Sign Out
+import Amplify
 
 struct ContentView: View {
-    @StateObject var pttManager = SkiPTTManager.shared
+    @StateObject private var pttManager = SkiPTTManager.shared
     
     var body: some View {
         VStack(spacing: 20) {
-            
-            // MARK: - Header & Sign Out
+            // Header
             VStack {
-                // Sign Out Button (Top Right)
                 HStack {
                     Spacer()
                     Button("Sign Out") {
-                        Task {
-                            await Amplify.Auth.signOut()
-                        }
+                        Task { await Amplify.Auth.signOut() }
                     }
                     .font(.caption)
                     .foregroundColor(.red)
@@ -29,41 +25,41 @@ struct ContentView: View {
                 
                 Text(pttManager.statusMessage)
                     .font(.headline)
+                    .multilineTextAlignment(.center)
             }
-            .padding(.top, 10)
+            .padding(.top)
             
-            // MARK: - PTT Controls
+            // Join / PTT Controls
             if !pttManager.isJoined {
-                Button("Join Ski Group") {
+                Button("Join Hakuba Ski Crew") {
                     pttManager.joinSkiChannel()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
             } else {
-                // The Big PTT Button
-                Button(action: {}) {
+                Button {} label: {
                     VStack {
                         Image(systemName: pttManager.isTransmitting ? "mic.fill" : "mic")
-                            .font(.system(size: 40))
-                        Text(pttManager.isTransmitting ? "Talking..." : "Hold to Talk")
+                            .font(.system(size: 50))
+                        Text(pttManager.isTransmitting ? "TALKING…" : "Hold to Talk")
                             .fontWeight(.bold)
                     }
                     .frame(width: 220, height: 220)
                     .background(pttManager.isTransmitting ? Color.red : Color.blue)
                     .foregroundColor(.white)
                     .clipShape(Circle())
-                    .shadow(radius: 10)
+                    .shadow(radius: 12)
                 }
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 0)
-                        .onChanged({ _ in
+                        .onChanged { _ in
                             if !pttManager.isTransmitting {
                                 pttManager.startTalking()
                             }
-                        })
-                        .onEnded({ _ in
+                        }
+                        .onEnded { _ in
                             pttManager.stopTalking()
-                        })
+                        }
                 )
                 
                 Button("Leave Group") {
@@ -74,41 +70,35 @@ struct ContentView: View {
             
             Divider()
             
-            // MARK: - Message History List
+            // Offline message history
             VStack(alignment: .leading) {
-                Text("Recent Audio")
+                Text("Missed Audio")
                     .font(.caption)
-                    .foregroundColor(.gray)
-                    .padding(.leading)
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal)
                 
                 List(pttManager.messages) { message in
                     HStack {
                         VStack(alignment: .leading) {
-                            Text("Voice Note")
-                                .font(.system(size: 16, weight: .medium))
+                            Text("Voice message")
                             Text(message.timeString)
-                                .font(.caption)
-                                .foregroundColor(.gray)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
                         }
-                        
                         Spacer()
-                        
-                        Text(String(format: "%.1fs", message.duration))
-                            .font(.caption)
-                            .foregroundColor(.gray)
-                        
-                        Button(action: {
+                        Button {
                             pttManager.playMessage(message)
-                        }) {
+                        } label: {
                             Image(systemName: "play.circle.fill")
                                 .font(.system(size: 30))
-                                .foregroundColor(.blue)
+                                .foregroundColor(.accentColor)
                         }
-                        .buttonStyle(BorderlessButtonStyle())
+                        .buttonStyle(.borderless)
                     }
                 }
                 .listStyle(.plain)
             }
         }
+        .padding()
     }
 }

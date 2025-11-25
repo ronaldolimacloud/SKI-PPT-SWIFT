@@ -4,7 +4,9 @@
 <dict>
 	<key>UIBackgroundModes</key>
 	<array>
-		<string>push-to-talk</string>
+		<string>voip</string>           <!-- REQUIRED FOR LIVE PTT AUDIO IN BACKGROUND -->
+		<string>audio</string>          <!-- For playback of missed messages -->
+		<string>push-to-talk</string>   <!-- PushToTalk framework requirement -->
 	</array>
 </dict>
 </plist>

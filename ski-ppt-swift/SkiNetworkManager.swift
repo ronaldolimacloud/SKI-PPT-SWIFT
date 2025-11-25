@@ -4,29 +4,66 @@ import Amplify
 import AWSCognitoAuthPlugin
 import AWSS3StoragePlugin
 import AWSAPIPlugin
-import UIKit // Needed for Device ID
+import UIKit
 
 class SkiNetworkManager {
     static let shared = SkiNetworkManager()
     
-    // Create a unique ID for this specific phone so we don't block our own messages
+    // Create a unique ID for this specific phone
     private let myDeviceId = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
     
     // MARK: - Configuration
     func configure() {
         do {
-            // 1. Load the Plugins
             try Amplify.add(plugin: AWSCognitoAuthPlugin())
             try Amplify.add(plugin: AWSS3StoragePlugin())
             try Amplify.add(plugin: AWSAPIPlugin())
-            
-            // 2. Configure Amplify
             try Amplify.configure(with: .amplifyOutputs)
             print("✅ Amplify Configured Successfully")
         } catch {
             print("❌ Amplify Config Failed: \(error)")
         }
     }
+
+    // Add this new function to your class
+func downloadAudioImmediate(key: String) async -> URL? {
+    print("🚀 PTT Background Download Started: \(key)")
+    let safeFileName = key.replacingOccurrences(of: "/", with: "_")
+    let localURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeFileName)
+    
+    do {
+        // This Amplify call wraps URLSession, which works in the background 
+        // time provided by the PushToTalk framework.
+        let downloadTask = Amplify.Storage.downloadFile(
+            path: .fromString(key),
+            local: localURL
+        )
+        let _ = try await downloadTask.value
+        print("✅ PTT Download Complete: \(localURL.path)")
+        return localURL
+    } catch {
+        print("❌ PTT Download Failed: \(error)")
+        return nil
+    }
+}
+
+    func downloadForPTT(key: String) async -> URL? {
+    let safeFileName = key.replacingOccurrences(of: "/", with: "_")
+    let localURL = FileManager.default.temporaryDirectory.appendingPathComponent(safeFileName)
+    
+    do {
+        // Force download even if app is in background
+        let downloadTask = Amplify.Storage.downloadFile(
+            path: .fromString(key), 
+            local: localURL
+        )
+        let _ = try await downloadTask.value
+        return localURL
+    } catch {
+        print("Failed to download PTT audio: \(error)")
+        return nil
+    }
+}
     
     // MARK: - 1. UPLOAD: Send Audio to S3
     func uploadAudio(fileURL: URL, duration: Double) async throws -> String {
@@ -42,7 +79,7 @@ class SkiNetworkManager {
             
             // Create Database Record
             let message = PTTMessage(
-                senderId: myDeviceId, // Uses real unique ID
+                senderId: myDeviceId,
                 audioKey: key,
                 channelId: "SkiCrew",
                 duration: duration
@@ -60,7 +97,11 @@ class SkiNetworkManager {
     }
     
     // MARK: - 2. LISTEN: Subscribe to new Messages
-    func subscribeToChannel(onMessageReceived: @escaping (String) -> Void) {
+    // THIS IS THE FUNCTION THAT CAUSED THE ERROR. IT NOW ACCEPTS STATUS UPDATES.
+    func subscribeToChannel(
+        onMessageReceived: @escaping (String) -> Void,
+        onConnectionStatusChanged: ((SubscriptionConnectionState) -> Void)? = nil
+    ) {
         
         print("🎧 Subscribing to SkiCrew channel...")
         let subscription = Amplify.API.subscribe(request: .subscription(of: PTTMessage.self, type: .onCreate))
@@ -74,7 +115,6 @@ class SkiNetworkManager {
                         case .success(let newMessage):
                             print("📡 New Message Signal: \(newMessage.audioKey)")
                             
-                            // If the ID matches ours, we ignore it (don't hear yourself)
                             if newMessage.senderId != self.myDeviceId {
                                 await downloadAndNotify(key: newMessage.audioKey, callback: onMessageReceived)
                             } else {
@@ -85,8 +125,10 @@ class SkiNetworkManager {
                             print("❌ Subscription Data Error: \(error)")
                         }
                         
+                    // THIS PART HANDLES THE CONNECTION STATUS UPDATES
                     case .connection(let state):
                         print("ℹ️ Subscription Connection State: \(state)")
+                        onConnectionStatusChanged?(state)
                     }
                 }
             } catch {
