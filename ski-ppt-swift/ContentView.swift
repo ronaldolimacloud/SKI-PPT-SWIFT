@@ -3,101 +3,184 @@ import Amplify
 
 struct ContentView: View {
     @StateObject private var pttManager = SkiPTTManager.shared
+    @State private var isPressingPTT = false
+    
+    private var statusColor: Color {
+        if !pttManager.isJoined {
+            return .orange
+        }
+        if pttManager.isTransmitting {
+            return .red
+        }
+        return .green
+    }
     
     var body: some View {
-        VStack(spacing: 20) {
-            // Header
-            VStack {
-                HStack {
-                    Spacer()
-                    Button("Sign Out") {
-                        Task { await Amplify.Auth.signOut() }
-                    }
-                    .font(.caption)
-                    .foregroundColor(.red)
-                    .padding(.trailing)
+        VStack(spacing: 24) {
+            // MARK: - Header
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Hakuba Ski Crew")
+                        .font(.title2.bold())
+                    Text(pttManager.statusMessage)
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    Text("You: \(pttManager.userLabel)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 
-                Image("icon")
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 80, height: 80)
+                Spacer()
                 
-                Text(pttManager.statusMessage)
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
+                Button("Sign Out") {
+                    Task { await Amplify.Auth.signOut() }
+                }
+                .font(.caption)
             }
-            .padding(.top)
             
-            // Join / PTT Controls
-            if !pttManager.isJoined {
-                Button("Join Hakuba Ski Crew") {
-                    pttManager.joinSkiChannel()
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-            } else {
-                Button {} label: {
-                    VStack {
-                        Image(systemName: pttManager.isTransmitting ? "mic.fill" : "mic")
-                            .font(.system(size: 50))
-                        Text(pttManager.isTransmitting ? "TALKING…" : "Hold to Talk")
-                            .fontWeight(.bold)
+            // MARK: - Status pill
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 12, height: 12)
+                
+                Text(pttManager.isJoined ? "Channel joined" : "Connecting / Tap Join")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                
+                Spacer()
+                
+                if pttManager.isJoined {
+                    Button {
+                        pttManager.leaveSkiChannel()
+                    } label: {
+                        Text("Leave")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.red.opacity(0.1))
+                            .cornerRadius(999)
                     }
-                    .frame(width: 220, height: 220)
-                    .background(pttManager.isTransmitting ? Color.red : Color.blue)
-                    .foregroundColor(.white)
-                    .clipShape(Circle())
-                    .shadow(radius: 12)
+                } else {
+                    Button {
+                        pttManager.joinSkiChannel()
+                    } label: {
+                        Text("Join")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.blue.opacity(0.1))
+                            .cornerRadius(999)
+                    }
                 }
-                .simultaneousGesture(
+            }
+            .padding(12)
+            .background(.thinMaterial)
+            .cornerRadius(16)
+            
+            // MARK: - PTT Button
+            VStack(spacing: 12) {
+                Text("Push-to-Talk")
+                    .font(.headline)
+                
+                ZStack {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: pttManager.isTransmitting ? [Color.red, Color.orange] : [Color.blue, Color.cyan],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 180, height: 180)
+                        .shadow(radius: pttManager.isTransmitting || isPressingPTT ? 16 : 8)
+                        .scaleEffect(pttManager.isTransmitting || isPressingPTT ? 1.08 : 1.0)
+                    
+                    VStack(spacing: 4) {
+                        Image(systemName: pttManager.isTransmitting ? "waveform.circle.fill" : "mic.circle.fill")
+                            .font(.system(size: 48, weight: .bold))
+                            .foregroundColor(.white)
+                        
+                        Text(pttManager.isTransmitting ? "LIVE" : "HOLD TO TALK")
+                            .font(.headline.weight(.semibold))
+                            .foregroundColor(.white)
+                        
+                        Text(pttManager.isJoined ? "Release to stop" : "Join channel to talk")
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.9))
+                    }
+                }
+                .opacity(pttManager.isJoined ? 1.0 : 0.5)
+                .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { _ in
-                            if !pttManager.isTransmitting {
+                            guard pttManager.isJoined else { return }
+                            if !isPressingPTT {
+                                isPressingPTT = true
                                 pttManager.startTalking()
                             }
                         }
                         .onEnded { _ in
+                            guard pttManager.isJoined else { return }
+                            isPressingPTT = false
                             pttManager.stopTalking()
                         }
                 )
+                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: pttManager.isTransmitting)
+                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isPressingPTT)
                 
-                Button("Leave Group") {
-                    pttManager.leaveSkiChannel()
+                if !pttManager.isJoined {
+                    Text("Waiting for PTT service / join to complete…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
-                .tint(.red)
             }
+            .frame(maxWidth: .infinity)
+            .padding()
+            .background(.ultraThinMaterial)
+            .cornerRadius(24)
             
-            Divider()
-            
-            // Offline message history
-            VStack(alignment: .leading) {
-                Text("Missed Audio")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal)
+            // MARK: - Recent Messages
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Recent voice messages")
+                        .font(.headline)
+                    Spacer()
+                }
                 
-                List(pttManager.messages) { message in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text("Voice message")
-                            Text(message.timeString)
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+                if pttManager.messages.isEmpty {
+                    Text("No saved messages yet. When someone sends offline audio it will appear here.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .padding(.top, 4)
+                } else {
+                    List(pttManager.messages) { message in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Voice message")
+                                    .font(.subheadline)
+                                Text(message.timeString)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                pttManager.playMessage(message)
+                            } label: {
+                                Image(systemName: "play.circle.fill")
+                                    .font(.system(size: 30))
+                                    .foregroundColor(.accentColor)
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        Spacer()
-                        Button {
-                            pttManager.playMessage(message)
-                        } label: {
-                            Image(systemName: "play.circle.fill")
-                                .font(.system(size: 30))
-                                .foregroundColor(.accentColor)
-                        }
-                        .buttonStyle(.borderless)
+                        .padding(.vertical, 4)
                     }
+                    .listStyle(.plain)
+                    .frame(maxHeight: 220)
                 }
-                .listStyle(.plain)
             }
+            
+            Spacer()
         }
         .padding()
     }

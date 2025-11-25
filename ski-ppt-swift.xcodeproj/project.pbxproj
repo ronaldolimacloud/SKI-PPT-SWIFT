@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		000BFF412ED5CB0F004E2ED2 /* Copus in Frameworks */ = {isa = PBXBuildFile; productRef = 000BFF402ED5CB0F004E2ED2 /* Copus */; };
+		000BFF432ED5CB0F004E2ED2 /* Opus in Frameworks */ = {isa = PBXBuildFile; productRef = 000BFF422ED5CB0F004E2ED2 /* Opus */; };
 		006E98492ED448E1006DC433 /* AWSCognitoAuthPlugin in Frameworks */ = {isa = PBXBuildFile; productRef = 006E98482ED448E1006DC433 /* AWSCognitoAuthPlugin */; };
 		006E984B2ED448E1006DC433 /* AWSS3StoragePlugin in Frameworks */ = {isa = PBXBuildFile; productRef = 006E984A2ED448E1006DC433 /* AWSS3StoragePlugin */; };
 		006E984D2ED448E1006DC433 /* Amplify in Frameworks */ = {isa = PBXBuildFile; productRef = 006E984C2ED448E1006DC433 /* Amplify */; };
@@ -47,7 +49,9 @@
 				006E98522ED455CF006DC433 /* AWSAPIPlugin in Frameworks */,
 				006E98502ED4492A006DC433 /* Authenticator in Frameworks */,
 				006E984D2ED448E1006DC433 /* Amplify in Frameworks */,
+				000BFF412ED5CB0F004E2ED2 /* Copus in Frameworks */,
 				006E98492ED448E1006DC433 /* AWSCognitoAuthPlugin in Frameworks */,
+				000BFF432ED5CB0F004E2ED2 /* Opus in Frameworks */,
 				006E984B2ED448E1006DC433 /* AWSS3StoragePlugin in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -96,6 +100,8 @@
 				006E984C2ED448E1006DC433 /* Amplify */,
 				006E984F2ED4492A006DC433 /* Authenticator */,
 				006E98512ED455CF006DC433 /* AWSAPIPlugin */,
+				000BFF402ED5CB0F004E2ED2 /* Copus */,
+				000BFF422ED5CB0F004E2ED2 /* Opus */,
 			);
 			productName = "ski-ppt-swift";
 			productReference = 006EB22F2ED421FC006DC433 /* ski-ppt-swift.app */;
@@ -128,6 +134,7 @@
 			packageReferences = (
 				006E98472ED448E1006DC433 /* XCRemoteSwiftPackageReference "amplify-swift" */,
 				006E984E2ED4492A006DC433 /* XCRemoteSwiftPackageReference "amplify-ui-swift-authenticator" */,
+				000BFF3F2ED5CB0F004E2ED2 /* XCRemoteSwiftPackageReference "swift-opus" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 006EB2302ED421FC006DC433 /* Products */;
@@ -394,6 +401,14 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		000BFF3F2ED5CB0F004E2ED2 /* XCRemoteSwiftPackageReference "swift-opus" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/alta/swift-opus.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.0.2;
+			};
+		};
 		006E98472ED448E1006DC433 /* XCRemoteSwiftPackageReference "amplify-swift" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/aws-amplify/amplify-swift";
@@ -413,6 +428,16 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		000BFF402ED5CB0F004E2ED2 /* Copus */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000BFF3F2ED5CB0F004E2ED2 /* XCRemoteSwiftPackageReference "swift-opus" */;
+			productName = Copus;
+		};
+		000BFF422ED5CB0F004E2ED2 /* Opus */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 000BFF3F2ED5CB0F004E2ED2 /* XCRemoteSwiftPackageReference "swift-opus" */;
+			productName = Opus;
+		};
 		006E98482ED448E1006DC433 /* AWSCognitoAuthPlugin */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 006E98472ED448E1006DC433 /* XCRemoteSwiftPackageReference "amplify-swift" */;

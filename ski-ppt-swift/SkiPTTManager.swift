@@ -10,6 +10,8 @@ import UIKit
 import Combine
 import AudioToolbox
 
+// MARK: - LocalMessage model
+
 struct LocalMessage: Identifiable {
     let id = UUID()
     let fileURL: URL
@@ -23,73 +25,106 @@ struct LocalMessage: Identifiable {
     }
 }
 
+// MARK: - Main PTT Manager
+
 @MainActor
 final class SkiPTTManager: NSObject, ObservableObject {
+    
     static let shared = SkiPTTManager()
+    
+    // MARK: - PTT Channel
     
     private var channelManager: PTChannelManager?
     private let channelUUID = UUID(uuidString: "E621E1F8-C36C-495A-93FC-0C247A3E6E5F")!
-
+    
     private let channelDescriptor = PTChannelDescriptor(
         name: "Hakuba Ski Crew",
         image: UIImage(named: "icon")
     )
     
+    // MARK: - UI State
+    
     @Published var isTransmitting = false
     @Published var isJoined = false
     @Published var statusMessage = "Initializing..."
     @Published var messages: [LocalMessage] = []
-
-    // MARK: - Live Streaming Audio (Phase 1)
-
+    @Published var userLabel: String
+    
+    // MARK: - Identity
+    
+    /// Stable ID for this device (used as senderId to backend).
+    private let senderId: String
+    
+    // MARK: - Live Streaming Audio
+    
     /// Shared AVAudioEngine for capture + playback
     private let audioEngine = AVAudioEngine()
-
-    /// Player node to play incoming audio (from remote skiers in future)
+    
+    /// Player node to play incoming audio (from remote skiers)
     private let playerNode = AVAudioPlayerNode()
-
-    /// The format we use for streaming – 16 kHz mono, float32
+    
+    /// The hardware format we use for streaming
     private var streamingFormat: AVAudioFormat?
-
-    /// Simple streaming client (loopback for now)
+    
+    /// Whether we currently have an input tap installed
+    private var micTapInstalled = false
+    
+    /// WebSocket streaming client (Opus in/out)
     private let streamingClient = SkiStreamingClient.shared
-
-
+    
+    // MARK: - Fallback Recorder (S3/AppSync)
     
     private var fallbackRecorder: AVAudioRecorder?
     private var fallbackRecordingStartTime: Date?
-
     
+    // MARK: - Init
     
     private override init() {
+        // Identity setup before super.init
+        let device = UIDevice.current
+        self.userLabel = device.name
+        self.senderId = device.identifierForVendor?.uuidString ?? UUID().uuidString
+        
         super.init()
-        // Note: PTT framework manages its own AudioSession, but we configure defaults here
+        
+        // PTT manages activation, but we set defaults here
         configureAudioSession()
         setupChannelManager()
         subscribeToOfflineMessages()
         requestMicPermissionEarly()
+        setupStreamingCallbacks()
     }
     
     private func requestMicPermissionEarly() {
-        Task { await MicrophonePermission.request() }
+        Task {
+            _ = await MicrophonePermission.request()
+        }
     }
+    
+    // MARK: - Audio Session
     
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord,
-                                   mode: .voiceChat,
-                                   options: [.duckOthers,
-                                             .allowBluetoothHFP,
-                                             .defaultToSpeaker,
-                                             .allowAirPlay,
-                                             .interruptSpokenAudioAndMixWithOthers])
-            // Do not activate here; PTT framework activates it for us in didActivate
-            print("Audio Session configured for Ski PTT")
+            try session.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [
+                    .duckOthers,
+                    .allowBluetoothHFP,
+                    .defaultToSpeaker,
+                    .allowAirPlay,
+                    .interruptSpokenAudioAndMixWithOthers
+                ]
+            )
+            // IMPORTANT: Do NOT setActive here; PTT will do that via didActivate
+            print("🎚️ Audio Session configured for Ski PTT")
         } catch {
-            print("Audio session error: \(error)")
+            print("❌ Audio session error: \(error)")
         }
     }
+    
+    // MARK: - PTT Channel Manager
     
     private func setupChannelManager() {
         Task { @MainActor in
@@ -98,27 +133,29 @@ final class SkiPTTManager: NSObject, ObservableObject {
                     delegate: self,
                     restorationDelegate: self
                 )
-                print("PTChannelManager created successfully")
+                print("✅ PTChannelManager created successfully")
                 statusMessage = "Joining Hakuba Crew..."
                 self.joinSkiChannel()
             } catch {
-                print("PTT init failed: \(error)")
+                print("❌ PTT init failed: \(error)")
                 statusMessage = "PTT unavailable"
             }
         }
     }
     
     // MARK: - Channel Actions
+    
     func joinSkiChannel() {
-    guard !isJoined else {
-        print("ℹ️ Already joined, ignoring join request")
-        return
-    }
+        guard !isJoined else {
+            print("ℹ️ Already joined, ignoring join request")
+            return
+        }
+        
         channelManager?.requestJoinChannel(
-        channelUUID: channelUUID,
-        descriptor: channelDescriptor
-    )
-}
+            channelUUID: channelUUID,
+            descriptor: channelDescriptor
+        )
+    }
     
     func leaveSkiChannel() {
         channelManager?.leaveChannel(channelUUID: channelUUID)
@@ -132,146 +169,136 @@ final class SkiPTTManager: NSObject, ObservableObject {
     func stopTalking() {
         channelManager?.stopTransmitting(channelUUID: channelUUID)
     }
-
-
-    // MARK: - Streaming Audio Setup (Phase 1)
-
+    
+    // MARK: - Streaming Setup (engine only, no mic tap yet)
+    
+    /// Configure the audio engine + player node once.
     private func setupStreamingIfNeeded() {
-    // Only configure once
-    if streamingFormat != nil && audioEngine.isRunning {
-        return
-    }
-
-    let input = audioEngine.inputNode
-
-    // Use the hardware format (usually 48k, 1ch, Float32)
-    let format = input.outputFormat(forBus: 0)
-    streamingFormat = format
-
-    // Attach player node for incoming audio
-    if !audioEngine.attachedNodes.contains(playerNode) {
-        audioEngine.attach(playerNode)
-        audioEngine.connect(playerNode,
-                            to: audioEngine.mainMixerNode,
-                            format: format)
-    }
-
-    // Remove any previous taps
-    input.removeTap(onBus: 0)
-
-    // ~20 ms of audio at the hardware sample rate
-    let bufferDuration: Double = 0.02
-    let framesPerBuffer = AVAudioFrameCount(format.sampleRate * bufferDuration)
-
-    input.installTap(onBus: 0,
-                 bufferSize: framesPerBuffer,
-                 format: format) { [weak self] buffer, _ in
-    guard let self else { return }
-
-    print("🎤 Captured \(buffer.frameLength) frames")
-
-    guard let data = self.pcmData(from: buffer, format: format) else { return }
-        self.streamingClient.sendAudioFrame(data)
-}
-
-    streamingClient.onFrameReceived = { [weak self] data in
-        guard let self else { return }
-        print("🔁 Remote frame received, bytes=\(data.count)")
-        Task { @MainActor in
-            self.handleIncomingPcmData(data)
-        }
-    }
-
-    do {
-        if !audioEngine.isRunning {
-            try audioEngine.start()
-            print("✅ AudioEngine started for streaming (hw format \(format.sampleRate) Hz)")
-        }
-    } catch {
-        print("❌ AudioEngine failed to start: \(error)")
-    }
-}
-
-    private func pcmData(from buffer: AVAudioPCMBuffer,
-                         format: AVAudioFormat) -> Data? {
-        guard let channelData = buffer.floatChannelData?.pointee else {
-            return nil
-        }
-
-        let frames = Int(buffer.frameLength)
-        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
-        let dataSize = frames * bytesPerFrame
-
-        return Data(bytes: channelData, count: dataSize)
-    }
-
-    private func handleIncomingPcmData(_ data: Data) {
-    guard let format = streamingFormat else { return }
-
-    let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
-    let frameCount = data.count / bytesPerFrame
-    guard frameCount > 0 else { return }
-
-    // Make sure engine is running
-    if !audioEngine.isRunning {
-        try? audioEngine.start()
-    }
-
-    guard let buffer = AVAudioPCMBuffer(pcmFormat: format,
-                                        frameCapacity: AVAudioFrameCount(frameCount)) else {
-        return
-    }
-
-    buffer.frameLength = AVAudioFrameCount(frameCount)
-
-    // Copy Data -> Float channel buffer safely
-    data.withUnsafeBytes { rawBuffer in
-        guard let src = rawBuffer.bindMemory(to: Float.self).baseAddress,
-              let dst = buffer.floatChannelData?.pointee else {
+        // Only configure once
+        if streamingFormat != nil && audioEngine.isRunning {
             return
         }
-
-        // frameCount == number of Float samples
-        dst.update(from: src, count: frameCount)
-    }
-
-    if !playerNode.isPlaying {
-        playerNode.play()
-    }
-
-    playerNode.scheduleBuffer(buffer, completionHandler: nil)
-}
-
-    private func startStreamingForChannel() {
-        // Use whatever channel id you want here; we'll align with AWS later.
-        let channelId = "HakubaSkiCrew"
-        let senderId = UIDevice.current.identifierForVendor?.uuidString ?? "unknown-device"
-        streamingClient.connect(channelId: channelId, senderId: senderId)
-    }
-
-    private func stopStreamingForChannel() {
-        streamingClient.disconnect()
+        
+        let input = audioEngine.inputNode
+        
+        // Use the hardware format (usually 48k, 1ch, Float32)
+        let format = input.outputFormat(forBus: 0)
+        streamingFormat = format
+        
+        // Attach player node for incoming audio
+        if !audioEngine.attachedNodes.contains(playerNode) {
+            audioEngine.attach(playerNode)
+            audioEngine.connect(
+                playerNode,
+                to: audioEngine.mainMixerNode,
+                format: format
+            )
+        }
+        
+        // Make sure there is no stale mic tap here.
+        input.removeTap(onBus: 0)
+        micTapInstalled = false
+        
+        do {
+            if !audioEngine.isRunning {
+                try audioEngine.start()
+                print("✅ AudioEngine started for streaming (hw format \(format.sampleRate) Hz)")
+            }
+        } catch {
+            print("❌ Failed to start AudioEngine for streaming: \(error)")
+        }
     }
     
-    // MARK: - Fallback Recording
+    /// Wire WebSocket → decoded Opus buffer → player node.
+    private func setupStreamingCallbacks() {
+        streamingClient.onBufferReceived = { [weak self] buffer in
+            guard let self else { return }
+            Task { @MainActor in
+                self.enqueueIncomingBuffer(buffer)
+            }
+        }
+    }
+    
+    // MARK: - Mic Capture (Opus → WebSocket)
+    
+    /// Start microphone → Opus → WebSocket capture when PTT is live.
+    private func startMicrophoneStreaming() {
+        setupStreamingIfNeeded()
+        guard let format = streamingFormat else {
+            print("⚠️ No streamingFormat set yet; cannot start mic streaming")
+            return
+        }
+        
+        let input = audioEngine.inputNode
+        
+        // Remove any previous tap and install fresh one
+        input.removeTap(onBus: 0)
+        
+        let frameDuration: TimeInterval = 0.02 // 20 ms frames
+        let framesPerBuffer = AVAudioFrameCount(format.sampleRate * frameDuration)
+        
+        input.installTap(onBus: 0,
+                         bufferSize: framesPerBuffer,
+                         format: format) { [weak self] buffer, _ in
+            guard let self else { return }
+            
+            // Encode using Opus
+            guard let opusPacket = OpusCodec.shared.encode(buffer) else {
+                return
+            }
+            
+            self.streamingClient.sendAudioFrame(opusPacket)
+        }
+        
+        micTapInstalled = true
+        print("🎙️ Mic tap installed for live streaming")
+    }
+    
+    /// Stop microphone capture when PTT stops transmitting.
+    private func stopMicrophoneStreaming() {
+        let input = audioEngine.inputNode
+        input.removeTap(onBus: 0)
+        micTapInstalled = false
+        print("🛑 Mic tap removed")
+    }
+    
+    // MARK: - Incoming Audio (Opus → PCM → speaker)
+    
+    /// Schedule a decoded Opus buffer into our player node.
+    private func enqueueIncomingBuffer(_ buffer: AVAudioPCMBuffer) {
+        setupStreamingIfNeeded()
+        
+        if !audioEngine.isRunning {
+            try? audioEngine.start()
+        }
+        
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        
+        playerNode.scheduleBuffer(buffer, completionHandler: nil)
+    }
+    
+    // MARK: - Fallback Recording (S3/AppSync)
+    
     private func startFallbackRecording() {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("fallback_\(UUID().uuidString).m4a")
         
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 44100,
+            AVSampleRateKey: 44_100,
             AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 64000
+            AVEncoderBitRateKey: 64_000
         ]
         
         do {
             fallbackRecorder = try AVAudioRecorder(url: url, settings: settings)
             fallbackRecorder?.record()
             fallbackRecordingStartTime = Date()
-            print("Fallback recording started")
+            print("🎙️ Fallback recording started")
         } catch {
-            print("Fallback recorder failed: \(error)")
+            print("❌ Fallback recorder failed: \(error)")
         }
     }
     
@@ -286,71 +313,79 @@ final class SkiPTTManager: NSObject, ObservableObject {
         
         Task {
             do {
-                let _ = try await SkiNetworkManager.shared.uploadAudio(fileURL: url, duration: duration)
-                print("Fallback message uploaded")
+                _ = try await SkiNetworkManager.shared.uploadAudio(
+                    fileURL: url,
+                    duration: duration
+                )
+                print("✅ Fallback message uploaded")
             } catch {
-                print("Fallback upload failed: \(error)")
+                print("❌ Fallback upload failed: \(error)")
             }
         }
     }
 }
 
 // MARK: - PTChannelManagerDelegate
+
 extension SkiPTTManager: PTChannelManagerDelegate {
     
     func channelManager(_ channelManager: PTChannelManager,
-                    didActivate audioSession: AVAudioSession) {
-    print("✅ PTT Audio Session Activated")
-    DispatchQueue.main.async {
-        self.statusMessage = "Ready to Talk"
+                        didActivate audioSession: AVAudioSession) {
+        print("✅ PTT Audio Session Activated")
+        DispatchQueue.main.async {
+            self.statusMessage = "Ready to Talk"
+        }
+        
+        do {
+            // Keep same category/mode as configureAudioSession
+            try audioSession.setCategory(
+                .playAndRecord,
+                mode: .voiceChat,
+                options: [
+                    .duckOthers,
+                    .allowBluetoothHFP,
+                    .defaultToSpeaker,
+                    .allowAirPlay,
+                    .interruptSpokenAudioAndMixWithOthers
+                ]
+            )
+            try audioSession.setActive(true)
+            
+            // Prepare engine + player (no mic tap yet)
+            setupStreamingIfNeeded()
+        } catch {
+            print("❌ Failed to configure/activate audio session in didActivate: \(error)")
+        }
     }
-
-    do {
-        // Keep same category/mode you set in configureAudioSession
-        try audioSession.setCategory(.playAndRecord,
-                                     mode: .voiceChat,
-                                     options: [
-                                        .duckOthers,
-                                        .allowBluetoothHFP,
-                                        .defaultToSpeaker,
-                                        .allowAirPlay,
-                                        .interruptSpokenAudioAndMixWithOthers
-                                     ])
-        try audioSession.setActive(true)
-
-        // 🔑 Start our streaming audio engine
-        setupStreamingIfNeeded()
-    } catch {
-        print("Failed to configure/activate audio session in didActivate: \(error)")
-    }
-}
     
-    // FIX 2: Added Missing Required Method 'didDeactivate'
     func channelManager(_ channelManager: PTChannelManager,
-                    didDeactivate audioSession: AVAudioSession) {
+                        didDeactivate audioSession: AVAudioSession) {
         print("🛑 PTT Audio Session Deactivated")
         DispatchQueue.main.async {
-            self.statusMessage = "Standby"
+            self.statusMessage = "PTT inactive"
+            self.isTransmitting = false
         }
-
-        playerNode.stop()
-        audioEngine.stop()
+        
+        stopMicrophoneStreaming()
     }
     
     func channelManager(_ channelManager: PTChannelManager,
-                    didJoinChannel channelUUID: UUID,
-                    reason: PTChannelJoinReason) {
+                        didJoinChannel channelUUID: UUID,
+                        reason: PTChannelJoinReason) {
         DispatchQueue.main.async {
             self.isJoined = true
             self.statusMessage = "Live on Hakuba Crew"
         }
-        print("Joined channel")
-
-        // Start our (loopback) streaming client
+        print("✅ Joined channel")
+        
+        // Connect WebSocket → API Gateway → Lambda → DynamoDB
         startStreamingForChannel()
-
-        channelManager.setTransmissionMode(.fullDuplex, channelUUID: channelUUID) { error in
-            if let error = error { print("Failed to set full-duplex: \(error)") }
+        
+        channelManager.setTransmissionMode(.fullDuplex,
+                                           channelUUID: channelUUID) { error in
+            if let error {
+                print("❌ Failed to set full-duplex: \(error)")
+            }
         }
     }
     
@@ -360,17 +395,19 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         DispatchQueue.main.async {
             self.isJoined = false
             self.statusMessage = "Left channel"
+            self.isTransmitting = false
         }
+        stopStreamingForChannel()
+        stopMicrophoneStreaming()
     }
     
-    // FIX 3: Use 'Error' instead of 'PTChannelError'
     func channelManager(_ channelManager: PTChannelManager,
                         failedToJoinChannel channelUUID: UUID,
                         error: Error) {
         DispatchQueue.main.async {
             self.statusMessage = "Join failed"
         }
-        print("Failed to join: \(error)")
+        print("❌ Failed to join: \(error)")
     }
     
     func channelManager(_ channelManager: PTChannelManager,
@@ -379,41 +416,48 @@ extension SkiPTTManager: PTChannelManagerDelegate {
         DispatchQueue.main.async {
             self.statusMessage = "Leave failed"
         }
-        print("Failed to leave: \(error)")
+        print("❌ Failed to leave: \(error)")
     }
     
     func channelManager(_ channelManager: PTChannelManager,
-                    channelUUID: UUID,
-                    didBeginTransmittingFrom source: PTChannelTransmitRequestSource) {
-    DispatchQueue.main.async {
-        self.isTransmitting = true
-        self.statusMessage = "YOU'RE LIVE"
+                        channelUUID: UUID,
+                        didBeginTransmittingFrom source: PTChannelTransmitRequestSource) {
+        DispatchQueue.main.async {
+            self.isTransmitting = true
+            self.statusMessage = "YOU'RE LIVE"
+        }
+        
+        // Start live mic → Opus → WebSocket
+        startMicrophoneStreaming()
+        
+        // For now we rely on live streaming only.
+        // startFallbackRecording()
     }
-
-    // Phase 1: we rely on live streaming via AVAudioEngine taps.
-    // So we DO NOT start the fallback recorder here.
-    // startFallbackRecording()
-}
-
-func channelManager(_ channelManager: PTChannelManager,
-                    channelUUID: UUID,
-                    didEndTransmittingFrom source: PTChannelTransmitRequestSource) {
-    DispatchQueue.main.async {
-        self.isTransmitting = false
-        self.statusMessage = "Listening"
+    
+    func channelManager(_ channelManager: PTChannelManager,
+                        channelUUID: UUID,
+                        didEndTransmittingFrom source: PTChannelTransmitRequestSource) {
+        DispatchQueue.main.async {
+            self.isTransmitting = false
+            self.statusMessage = "Listening"
+        }
+        
+        // Stop live mic → Opus → WebSocket
+        stopMicrophoneStreaming()
+        
+        // Phase 1: live streaming only, no S3/AppSync upload
+        // stopAndUploadFallback()
     }
-
-    // Phase 1: live streaming only, no S3/AppSync upload
-    // stopAndUploadFallback()
-}
     
     func incomingPushResult(channelManager: PTChannelManager,
                             channelUUID: UUID,
                             pushPayload: [String : Any]) -> PTPushResult {
         let speakerName = pushPayload["activeSpeaker"] as? String ?? "Skier"
         
-        let participant = PTParticipant(name: speakerName,
-                                       image: UIImage(systemName: "mic.fill"))
+        let participant = PTParticipant(
+            name: speakerName,
+            image: UIImage(systemName: "mic.fill")
+        )
         return .activeRemoteParticipant(participant)
     }
     
@@ -425,15 +469,15 @@ func channelManager(_ channelManager: PTChannelManager,
     }
     
     func channelManager(_ channelManager: PTChannelManager,
-                        failedToBeginTransmittingInChannel channelUUID: UUID,
+                        failedToStartTransmittingInChannel channelUUID: UUID,
                         error: Error) {
-        print("Live TX failed: \(error)")
+        print("❌ Live TX start failed: \(error)")
     }
     
     func channelManager(_ channelManager: PTChannelManager,
                         failedToStopTransmittingInChannel channelUUID: UUID,
                         error: Error) {
-        print("Live TX stop failed: \(error)")
+        print("❌ Live TX stop failed: \(error)")
     }
     
     func incomingServiceUpdatePush(channelManager: PTChannelManager,
@@ -447,13 +491,15 @@ func channelManager(_ channelManager: PTChannelManager,
 }
 
 // MARK: - PTChannelRestorationDelegate
+
 extension SkiPTTManager: PTChannelRestorationDelegate {
-        func channelDescriptor(restoredChannelUUID channelUUID: UUID) -> PTChannelDescriptor {
+    func channelDescriptor(restoredChannelUUID channelUUID: UUID) -> PTChannelDescriptor {
         return channelDescriptor
     }
 }
 
-// MARK: - Offline / Missed Message Handling
+// MARK: - Offline / Missed Message Handling + WebSocket helpers
+
 extension SkiPTTManager {
     private func subscribeToOfflineMessages() {
         SkiNetworkManager.shared.subscribeToChannel { [weak self] localPath in
@@ -462,8 +508,8 @@ extension SkiPTTManager {
             
             DispatchQueue.main.async {
                 if UIApplication.shared.applicationState == .active {
-                     let msg = LocalMessage(fileURL: url, timestamp: Date())
-                     self.playMessage(msg)
+                    let msg = LocalMessage(fileURL: url, timestamp: Date())
+                    self.playMessage(msg)
                 }
                 
                 let msg = LocalMessage(fileURL: url, timestamp: Date())
@@ -476,5 +522,18 @@ extension SkiPTTManager {
         try? AVAudioSession.sharedInstance().setActive(true)
         let player = try? AVAudioPlayer(contentsOf: message.fileURL)
         player?.play()
+    }
+    
+    // WebSocket connect helpers
+    
+    private func startStreamingForChannel() {
+        let channelId = "HakubaSkiCrew"
+        streamingClient.connect(channelId: channelId,
+                                senderId: senderId,
+                                displayName: userLabel)
+    }
+    
+    private func stopStreamingForChannel() {
+        streamingClient.disconnect()
     }
 }
